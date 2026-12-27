@@ -57,6 +57,8 @@ export default {
   // nextDebug: true,
   // allowOrigins: ["https://api.example.test:8000"],
   // screenshots: "off",
+  // pageText: "off",
+  // realSaves: "https://app.example.test:3000",
   // storageState: ".frontend-chaos/auth.json",
 };
 ```

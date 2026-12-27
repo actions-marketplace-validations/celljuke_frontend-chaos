@@ -31,7 +31,18 @@ import {
   graphqlName,
   isRead,
   readRules,
+  remember as rememberSaves,
+  sendSaves,
 } from "@frontend-chaos/network";
+import {
+  focusedName,
+  hiddenText,
+  hideSecrets,
+  scrolled,
+  scrollLeft,
+  settle,
+  type Seen,
+} from "./view.js";
 import {
   beforeSave,
   canFail,
@@ -132,11 +143,26 @@ export async function openSession(
     early = new Map<string, boolean>(),
     lastSent = new Map<string, number>(),
     dialogs: string[] = [];
+  const recent: Seen = { writes: [], dialogs: [] };
+  let errorsShown = 0;
+  const memory = plan.writes === "echo" ? rememberSaves(page, base) : undefined;
+  const send = plan.writes === "real" ? sendSaves.get(page) : undefined;
+  if (plan.writes === "real" && !send)
+    throw Error(
+      'writes "real" needs realSaves in frontend-chaos.config.ts. Ask the user which local test server may receive saves.',
+    );
+  const accept = plan.dialogs === "accept";
   const dialog = (d: Dialog) => {
     if (d.type() === "alert") dialogs.push(d.message());
-    void d.dismiss().catch(() => {});
+    if (recent.dialogs.length < 20)
+      recent.dialogs.push({
+        type: d.type(),
+        message: d.message(),
+        answer: accept ? "accepted" : "dismissed",
+      });
+    void (accept ? d.accept(d.defaultValue()) : d.dismiss()).catch(() => {});
   };
-  if (saves.length) page.on("dialog", dialog);
+  if (saves.length || accept) page.on("dialog", dialog);
   const remember = async () => {
     const waiting = saves.filter((r) => !r.route);
     if (!waiting.length) return;
@@ -204,6 +230,25 @@ export async function openSession(
         record("blocked", item.method + " " + item.target);
       return route.abort();
     };
+    // Undefined when a save must not leave the page.
+    const save = async () => {
+      if (!send) return;
+      const { pathname } = new URL(url);
+      // A save may arrive although its answer is lost.
+      const status = await send(route).catch(() => 0);
+      if (status === undefined) return;
+      if (!status) await route.abort();
+      if (recent.writes.length < 50)
+        recent.writes.push({
+          method,
+          path: pathname,
+          answer: status
+            ? "sent to the test server, status " + status
+            : "sent to the test server, no usable answer",
+        });
+      record("sent", method + " " + pathname);
+      return status;
+    };
     if (!url.startsWith(base + "/")) {
       if (
         reads(request) &&
@@ -211,6 +256,7 @@ export async function openSession(
         allowedOrigins.get(page)?.has(new URL(url).origin)
       )
         return route.fallback();
+      if (!reads(request) && (await save()) !== undefined) return;
       return block("cross-origin");
     }
     const path = url.slice(base.length);
@@ -264,13 +310,27 @@ export async function openSession(
       unexpected = "Unplanned repeat: " + matching[0].id;
       return route.abort();
     }
-    if (!reads(request)) return block("write");
+    if (!reads(request)) {
+      if ((await save()) !== undefined) return;
+      const reply = await memory?.answer(request);
+      if (recent.writes.length < 50)
+        recent.writes.push({
+          method,
+          path: path.split("?")[0],
+          answer: reply ? "made up, not saved" : "blocked",
+        });
+      if (!reply) return block("write");
+      record("made-up answer", method + " " + path.split("?")[0]);
+      return route.fulfill(reply);
+    }
+    if (await memory?.read(route)) return;
     return route.fallback();
   };
   await page.route("**/*", intercept);
   async function close() {
     page.off("requestfailed", failed);
     page.off("dialog", dialog);
+    memory?.stop();
     await page.unroute("**/*", intercept);
     await Promise.allSettled(
       rules.filter((r) => r.route && !r.done).map((r) => r.route?.abort()),
@@ -305,7 +365,9 @@ export async function openSession(
       if (!rule) throw Error("Unknown request " + id);
       return rule;
     };
-    if (["click", "doubleClick", "press", "select"].includes(s.op))
+    if (
+      ["click", "doubleClick", "press", "type", "drag", "select"].includes(s.op)
+    )
       await remember();
     switch (s.op) {
       case "releaseTogether": {
@@ -335,7 +397,9 @@ export async function openSession(
         );
         break;
       case "click":
-        await page.locator(s.selector).click({ timeout });
+        await page
+          .locator(s.selector)
+          .click({ timeout, modifiers: s.modifiers });
         break;
       case "doubleClick":
         await page.locator(s.selector).dblclick({ timeout });
@@ -344,6 +408,8 @@ export async function openSession(
         await page.locator(s.selector).hover({ timeout });
         break;
       case "select":
+        // A person cannot choose without focusing the field first.
+        await page.locator(s.selector).focus({ timeout });
         await page.locator(s.selector).selectOption(s.value, { timeout });
         break;
       case "reload":
@@ -353,8 +419,61 @@ export async function openSession(
         await page.locator(s.selector).fill(s.value, { timeout });
         break;
       case "press":
-        await page.locator(s.selector).press(s.key, { timeout });
+        if (s.selector)
+          await page.locator(s.selector).press(s.key, { timeout });
+        else await page.keyboard.press(s.key);
         break;
+      case "type":
+        await page.keyboard.type(s.text);
+        break;
+      case "scroll": {
+        // A real wheel over the element, so the page decides what moves.
+        await page.locator(s.selector).hover({ timeout });
+        const from = await page.evaluate(scrolled);
+        await page.mouse.wheel(s.x, s.y);
+        let at = from,
+          still = 0;
+        for (const end = Date.now() + 1500; still < 3 && Date.now() < end;) {
+          await new Promise((done) => setTimeout(done, 50));
+          const now = await page.evaluate(scrolled);
+          still = now.x === at.x && now.y === at.y ? still + 1 : 0;
+          at = now;
+        }
+        recent.scrolled = {
+          x: at.x - from.x,
+          y: at.y - from.y,
+          left: await page
+            .locator(s.selector)
+            .evaluate(scrollLeft, { x: s.x, y: s.y }, { timeout }),
+        };
+        break;
+      }
+      case "drag": {
+        const source = page.locator(s.selector);
+        await source.hover({ timeout });
+        const start = await source.boundingBox({ timeout });
+        if (!start) throw Error("Nothing to drag at " + s.selector);
+        await page.mouse.down();
+        try {
+          let end = {
+            x: start.x + start.width / 2 + (s.by?.x ?? 0),
+            y: start.y + start.height / 2 + (s.by?.y ?? 0),
+          };
+          if (s.to) {
+            const target = page.locator(s.to);
+            await target.scrollIntoViewIfNeeded({ timeout });
+            const box = await target.boundingBox({ timeout });
+            if (!box) throw Error("Nothing to drop on at " + s.to);
+            end = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+          }
+          await page.mouse.move(end.x, end.y, { steps: 12 });
+          // Drag libraries choose the drop target on a move inside it.
+          await page.mouse.move(end.x + 1, end.y + 1);
+        } finally {
+          await page.mouse.up();
+        }
+        break;
+      }
       case "viewport":
         await page.setViewportSize({ width: s.width, height: s.height });
         break;
@@ -710,10 +829,57 @@ export async function openSession(
       ...seen,
     };
   }
+  async function privateText() {
+    const found = await page
+      .locator("body")
+      .evaluate(hiddenText, null, { timeout });
+    for (const mask of plan.mask)
+      for (const el of await page.locator(mask).all())
+        found.push(
+          ...(await el.evaluate(hiddenText, true, { timeout }).catch(() => {
+            throw Error("The page changed while hiding " + mask);
+          })),
+        );
+    return found;
+  }
+  // What a user would see now. Callers must hide private text before it
+  // leaves the machine.
+  async function read(selector?: string) {
+    const secrets = await privateText();
+    const focused = await page.evaluate(focusedName);
+    const text = await page
+      .locator(selector ?? "body")
+      .first()
+      .ariaSnapshot({ timeout });
+    // Again, in case something was typed or loaded in between.
+    secrets.push(...(await privateText()));
+    return {
+      path: new URL(page.url()).pathname,
+      text: hideSecrets(text, secrets),
+      focused: hideSecrets(focused, secrets),
+    };
+  }
+  // What happened since the last call.
+  function news() {
+    const { pageErrors = [], consoleErrors = [] } = observed();
+    const errors = [...pageErrors, ...consoleErrors];
+    const result = {
+      errors: errors.slice(errorsShown),
+      writes: recent.writes.splice(0),
+      dialogs: recent.dialogs.splice(0),
+      ...(recent.scrolled ? { scrolled: recent.scrolled } : {}),
+    };
+    errorsShown = errors.length;
+    delete recent.scrolled;
+    return result;
+  }
   return {
     step,
     check,
     summary,
+    settle: () => settle(page),
+    read,
+    news,
     close,
     events,
     timeline,

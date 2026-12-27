@@ -26,8 +26,10 @@ export type Visit = {
   loading?: string;
   errorMarker?: string;
   timeoutMs: number;
+  // Pressed after the page has loaded, for a form that a button opens.
+  opener?: string;
 };
-const busy = '[aria-busy="true"],[role="progressbar"]';
+export const busy = '[aria-busy="true"],[role="progressbar"]';
 export const pause = (ms: number) =>
   new Promise((done) => setTimeout(done, ms));
 // Open the page and wait until it has its data. Undefined means it did not load.
@@ -37,9 +39,11 @@ export async function open(
   visit: Visit,
   // Prepare the names that are safe to print.
   named = false,
+  prepare?: (page: Page) => void,
 ) {
   const page = await createLocalPage(browser, project);
   try {
+    prepare?.(page);
     page.setDefaultTimeout(visit.timeoutMs);
     await page.setViewportSize({ width: 1280, height: 800 });
     const response = await page.goto(new URL(visit.path, project.origin).href, {
@@ -62,6 +66,10 @@ export async function open(
       .first()
       .waitFor({ state: "hidden", timeout: 3000 })
       .catch(() => {});
+    if (visit.opener) {
+      await page.locator(visit.opener).click({ timeout: 2000 });
+      await pause(400);
+    }
     if (named) await page.evaluate(measureControls);
     return page;
   } catch {
@@ -71,15 +79,18 @@ export async function open(
 export const text = (page: Page, visit: Visit) =>
   page.evaluate(pageText, visit.loading ?? busy);
 
-type Control = { selector: string; name: string };
-// Controls whose role or name says that they show more, not that they change
-// something. Links are left out because they lead to another page.
-function openers(): Control[] {
+export type Control = { selector: string; name: string; label?: string };
+// Controls whose role or name says that they show more, or those that say they
+// change something. Links are left out because they lead to another page.
+export function openers(kind: "reads" | "actions" | void): Control[] {
   const names = (window as unknown as Record<symbol, (e: Element) => string>)[
     Symbol.for("frontend-chaos.control-name")
   ];
   const more =
     /^(?:load|show|view|see|fetch) (?:more|all|older|newer|earlier|next|previous|details?|comments?|replies|history)\b|^(?:next|previous) (?:page|day|week|month|year)$|^(?:more|older|newer|next|details)$/i;
+  const changes =
+    /^\W*(?:new|add|create|edit|rename|invite|write|compose|report|reply|delete|remove|cancel|archive|approve|reject|decline|accept|confirm|publish|save|send|assign|mark|resolve)\b(?!.*\b(?:account|payment|pay|card)\b)/i;
+  const actions = kind === "actions";
   const never =
     /\b(?:log ?out|sign ?out|delete|remove|cancel|pay|buy|send|submit|save)\b/i;
   const found: Control[] = [];
@@ -89,8 +100,9 @@ function openers(): Control[] {
   for (const e of all) {
     const label = (e.getAttribute("aria-label") ?? e.innerText ?? "").trim();
     const role = e.getAttribute("role");
-    const wanted =
-      e.localName === "summary"
+    const wanted = actions
+      ? (e.localName === "button" || role === "button") && changes.test(label)
+      : e.localName === "summary"
         ? !e.parentElement?.matches("details[open]")
         : role === "tab"
           ? e.getAttribute("aria-selected") !== "true"
@@ -98,9 +110,10 @@ function openers(): Control[] {
             (e.getAttribute("aria-expanded") === "false" || more.test(label));
     if (
       !wanted ||
-      never.test(label) ||
+      (!actions && never.test(label)) ||
       e.matches(':disabled,[aria-disabled="true"],a[href]') ||
-      (e.closest("form") && e.matches('button:not([type="button"])')) ||
+      (e.closest("form") &&
+        (actions || e.matches('button:not([type="button"])'))) ||
       !e.getClientRects().length ||
       !e.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
     )
@@ -117,6 +130,8 @@ function openers(): Control[] {
     found.push({
       selector: ["body", ...parts].join(" > "),
       name: names?.(e) ?? "Control",
+      // Used to tell buttons apart. It is never printed.
+      label: label.replace(/\d+/g, "#"),
     });
   }
   return found.slice(0, 12);
@@ -179,7 +194,7 @@ export async function discoverClicks(
   try {
     // What the page asks for again by itself does not belong to a click.
     await pause(500);
-    const controls = await page.evaluate(openers);
+    const controls = await page.evaluate(openers, "reads" as const);
     const path = new URL(page.url()).pathname;
     for (const control of controls) {
       for (const r of fresh) known.add(identity(r));
@@ -392,6 +407,8 @@ export type SimpleForm = {
   name: string;
   submit: string;
   password: boolean;
+  // Only selects and checkboxes.
+  choices: boolean;
   fields: FormField[];
 };
 const fieldList =
@@ -499,10 +516,13 @@ function simpleForms(list: string): SimpleForm[] {
       if (!e.value.trim()) empty++;
       fields.push({ index: at, kind: "text", value });
     });
-    if (!fields.some((f) => f.kind === "text")) return;
+    // Without text it may only filter what the page shows.
+    const choices = !fields.some((f) => f.kind === "text");
+    if (choices && !controls.some(shown)) return;
     found.push({
       index,
       name: names?.(submit[0]) ?? "Form",
+      choices,
       submit: 'button[type="submit"],button:not([type]),input[type="submit"]',
       password: controls.some((e) => e.type === "password"),
       // Keep what an edit form already shows, except for one changed field.
@@ -527,23 +547,68 @@ export async function findForms(
   const page = await open(browser, project, visit);
   if (!page) return [];
   try {
-    await page.evaluate(measureControls);
-    return await page.evaluate(simpleForms, fieldList);
+    return await formsOn(page);
   } catch {
     return [];
   } finally {
     await page.close().catch(() => {});
   }
 }
+export async function formsOn(page: Page) {
+  await page.evaluate(measureControls);
+  return page.evaluate(simpleForms, fieldList);
+}
 const telemetry =
   /\/(?:track(?:ing)?|analytics|telemetry|metrics|events?|logs?|collect|beacon|vitals)(?:\/|$)/i;
-const saveReasons: Record<SaveProblem, string> = {
+export const saveReasons: Record<SaveProblem, string> = {
   "false-success": "The page showed a success message after the save failed",
   "no-error": "The save failed and the page showed no error message",
   "still-loading": "The save failed and the page kept loading",
   "lost-text": "The save failed and what the user entered was gone",
   "dead-retry": "The retry button did not send the request again",
 };
+// A request of the app that would change data.
+export function isWrite(r: Request, project: ProjectConfig) {
+  const origin = new URL(project.origin).origin,
+    url = new URL(r.url());
+  return (
+    !isRead(r, project.postReads) &&
+    ["fetch", "xhr"].includes(r.resourceType()) &&
+    (url.origin === origin ||
+      (project.allowOrigins ?? []).some(
+        (v) => new URL(v).origin === url.origin,
+      )) &&
+    !telemetry.test(url.pathname) &&
+    impactOf(
+      {
+        url: r.url(),
+        method: r.method(),
+        type: r.resourceType(),
+        headers: r.headers(),
+      },
+      "write",
+      origin,
+      project.ignoreBlocked,
+    ) !== "note"
+  );
+}
+// Wait until the page sends something. False when it never does.
+export async function arrived(
+  state: { writes: unknown[]; left: boolean },
+  tenths = 30,
+) {
+  for (let i = 0; i < tenths && !state.writes.length && !state.left; i++)
+    await pause(100);
+  return state.writes.length > 0;
+}
+function isGraphql(r: Request) {
+  if (/graphql/i.test(new URL(r.url()).pathname)) return true;
+  try {
+    return typeof JSON.parse(r.postData() ?? "").query === "string";
+  } catch {
+    return false;
+  }
+}
 // The body is undefined when the browser does not show it, as with a file.
 type Sent = { url: string; body: string | null | undefined };
 const plain = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -576,6 +641,20 @@ export function carriesTyped(
   if (/[\w+/=]{40,}|[^\t\n\r\x20-\x7e\u00a0-\ufffc]/.test(bodies)) return;
   return false;
 }
+const scope = (form: SimpleForm) => "form >> nth=" + form.index + " >> ";
+const fieldSelector = (form: SimpleForm, f: FormField) =>
+  scope(form) + "css=" + fieldList + " >> nth=" + f.index;
+export const submitButton = (page: Page, form: SimpleForm) =>
+  page.locator(scope(form) + "css=" + form.submit).filter({ visible: true });
+export async function fill(page: Page, form: SimpleForm) {
+  for (const f of form.fields) {
+    const target = page.locator(fieldSelector(form, f));
+    if (f.kind === "select")
+      await target.selectOption(f.value, { timeout: 2000 });
+    else if (f.kind === "check") await target.check({ timeout: 2000 });
+    else await target.fill(f.value, { timeout: 2000 });
+  }
+}
 // Fill the form and press its button. Every write gets a made-up answer, so
 // nothing reaches the server.
 export async function checkForm(
@@ -590,15 +669,26 @@ export async function checkForm(
   double?: Outcome;
   sent?: Outcome;
   session?: Outcome;
+  rejected?: Outcome;
   silent?: boolean;
 }> {
   const origin = new URL(project.origin).origin;
-  const allowed = [
-    origin,
-    ...(project.allowOrigins ?? []).map((v) => new URL(v).origin),
-  ];
   // What the last run sent. It stays in memory and is never reported.
   let requests: Sent[] = [];
+  // How this app marks a good answer, such as {"ok": true}. An app that does
+  // this can also say no with status 200.
+  let flag: "ok" | "success" | undefined;
+  const learn = (page: Page) =>
+    page.on("response", async (r) => {
+      if (
+        r.request().method() !== "GET" ||
+        new URL(r.url()).origin !== origin ||
+        !(r.headers()["content-type"] ?? "").includes("json")
+      )
+        return;
+      const body = await r.json().catch(() => undefined);
+      flag ??= (["ok", "success"] as const).find((k) => body?.[k] === true);
+    });
   async function run<T>(
     answer: (route: Route) => Promise<void>,
     use: (
@@ -609,7 +699,7 @@ export async function checkForm(
     expired = false,
   ): Promise<T | undefined> {
     requests = [];
-    const page = await open(browser, project, visit);
+    const page = await open(browser, project, visit, false, learn);
     if (!page) return;
     const state = {
       writes: [] as { key: string; at: number }[],
@@ -637,24 +727,7 @@ export async function checkForm(
             });
           return signedOut(route).catch(() => {});
         }
-        if (
-          isRead(r, project.postReads) ||
-          !["fetch", "xhr"].includes(r.resourceType()) ||
-          !allowed.includes(url.origin) ||
-          telemetry.test(url.pathname) ||
-          impactOf(
-            {
-              url: r.url(),
-              method: r.method(),
-              type: r.resourceType(),
-              headers: r.headers(),
-            },
-            "write",
-            origin,
-            project.ignoreBlocked,
-          ) === "note"
-        )
-          return route.fallback();
+        if (!isWrite(r, project)) return route.fallback();
         state.writes.push({
           key: r.method() + " " + url.pathname,
           at: Date.now(),
@@ -666,13 +739,7 @@ export async function checkForm(
         });
         await answer(route).catch(() => {});
       });
-      for (const f of form.fields) {
-        const target = page.locator(selectorOf(f));
-        if (f.kind === "select")
-          await target.selectOption(f.value, { timeout: 2000 });
-        else if (f.kind === "check") await target.check({ timeout: 2000 });
-        else await target.fill(f.value, { timeout: 2000 });
-      }
+      await fill(page, form);
       return await use(page, state);
     } catch {
       return;
@@ -680,16 +747,8 @@ export async function checkForm(
       await page.close().catch(() => {});
     }
   }
-  const scope = "form >> nth=" + form.index + " >> ";
-  const selectorOf = (f: FormField) =>
-    scope + "css=" + fieldList + " >> nth=" + f.index;
-  const button = (page: Page) =>
-    page.locator(scope + "css=" + form.submit).filter({ visible: true });
-  const arrived = async (state: { writes: unknown[]; left: boolean }) => {
-    for (let i = 0; i < 30 && !state.writes.length && !state.left; i++)
-      await pause(100);
-    return state.writes.length > 0;
-  };
+  const selectorOf = (f: FormField) => fieldSelector(form, f);
+  const button = (page: Page) => submitButton(page, form);
   const refuse = (route: Route) =>
     pause(100).then(() =>
       route.fulfill({ status: 500, json: { error: "Temporary test outage" } }),
@@ -697,6 +756,19 @@ export async function checkForm(
   const signedOut = (route: Route) =>
     route.fulfill({ status: 401, json: { error: "Session expired" } });
 
+  // The save works, but the server does not accept these values.
+  const message = "Check the values and try again.";
+  const reject = async (route: Route) => {
+    await pause(100);
+    const graphql = isGraphql(route.request());
+    return route.fulfill(
+      graphql
+        ? { status: 200, json: { data: null, errors: [{ message }] } }
+        : flag
+          ? { status: 200, json: { [flag]: false, message, error: message } }
+          : { status: 422, json: { message, error: message } },
+    );
+  };
   type Failed =
     | { sent: false; left: boolean }
     | {
@@ -707,9 +779,9 @@ export async function checkForm(
         lost?: boolean;
       };
   const typed = form.fields.filter((f) => f.kind === "text");
-  const failing = (expired = false) =>
+  const failing = (expired = false, answer = refuse) =>
     run<Failed>(
-      expired ? signedOut : refuse,
+      expired ? signedOut : answer,
       (page, state) => use(page, state, expired),
       expired,
     );
@@ -801,7 +873,7 @@ export async function checkForm(
   }
   const first = await failing();
   if (!first) return {};
-  if (!first.sent) return first.left ? {} : { silent: true };
+  if (!first.sent) return first.left || form.choices ? {} : { silent: true };
   const values = typed.map((f) => f.value);
   let sent: Outcome | undefined;
   const carried = carriesTyped(requests, values);
@@ -901,10 +973,41 @@ export async function checkForm(
             : { status: "passed" };
         })
       : undefined;
+  const rejected =
+    failed.status === "passed"
+      ? await repeated(async () => {
+          const found = await failing(false, reject);
+          if (!found?.sent) return;
+          if (!found.problems)
+            return unsure(found.unclear ?? "It is not clear");
+          // Sending the same values again would not help.
+          const problems = found.problems.filter((p) => p !== "dead-retry");
+          return problems.length
+            ? {
+                status: "broke",
+                reason: problems
+                  .map((p) =>
+                    saveReasons[p]
+                      .replace(
+                        "the save failed",
+                        "the server refused the values",
+                      )
+                      .replace(
+                        "The save failed",
+                        "The server refused the values",
+                      ),
+                  )
+                  .join(". "),
+                next: "Read the answer before you say that it worked. Show why the values were refused.",
+              }
+            : { status: "passed" };
+        })
+      : undefined;
   return {
     failed,
     sent,
     session,
+    rejected,
     double: !count
       ? undefined
       : count > 1
