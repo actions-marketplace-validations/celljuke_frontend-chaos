@@ -1,8 +1,8 @@
-import { cleanText, graphqlReads } from "@frontend-chaos/network";
+import { cleanText, graphqlReads, peerReads } from "@frontend-chaos/network";
 import { errorLines, isEmptyState } from "@frontend-chaos/ui";
 import { isAnnounced } from "./announced.js";
 import type { ScanInput } from "@frontend-chaos/core";
-import type { JSHandle, Page, Request, Response } from "playwright";
+import type { JSHandle, Page, Request, Response, Route } from "playwright";
 
 // What the page did about a failed request once it stopped retrying.
 export type FailureUi = {
@@ -21,8 +21,45 @@ export type FailureUi = {
   unclear?: boolean;
   empty?: boolean;
   defect?: boolean;
+  // The failing page shows an empty state that a normal load does not show.
+  saysEmpty?: boolean;
+  // The start of the error message, without private text.
+  message?: string;
+  // Other requests in the same batch that had to fail with it.
+  together?: number;
 };
-export type PageText = { lines: string[]; media: number; busy: boolean };
+export type PageText = {
+  lines: string[];
+  media: number;
+  busy: boolean;
+  // Lines that only one of two normal loads showed.
+  varying?: string[];
+};
+// Text that differs between two normal loads says nothing about a failure.
+export function commonText(a: PageText, b?: PageText): PageText {
+  if (!b) return a;
+  const inA = new Set(a.lines.map(same)),
+    inB = new Set(b.lines.map(same));
+  return {
+    lines: a.lines.filter((line) => inB.has(same(line))),
+    varying: [
+      ...a.lines.filter((line) => !inB.has(same(line))),
+      ...b.lines.filter((line) => !inA.has(same(line))),
+    ],
+    media: Math.min(a.media, b.media),
+    busy: a.busy || b.busy,
+  };
+}
+// "0 of 0", "1-25 of 40 results" or "Page 1 of 3". It says how much is shown.
+const isCounter = (line: string) =>
+  /\d/.test(line) &&
+  !line
+    .toLowerCase()
+    .replace(
+      /\b(?:of|to|from|in|items?|results?|rows?|entries|records?|pages?|total|selected|showing|per)\b/g,
+      "",
+    )
+    .match(/\p{L}/u);
 export function pageText(loading: string): PageText {
   const shown = (e: Element) =>
     e.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
@@ -40,9 +77,9 @@ export function pageText(loading: string): PageText {
     busy: [...document.querySelectorAll(loading)].some(shown),
   };
 }
-const busySelector = '[aria-busy="true"],[role="progressbar"]';
+export const busySelector = '[aria-busy="true"],[role="progressbar"]';
 // Counters and times change on every load.
-const same = (line: string) => line.toLowerCase().replace(/\d+/g, "#");
+export const same = (line: string) => line.toLowerCase().replace(/\d+/g, "#");
 // Decide what a failing page is missing. An unknown language or wording must
 // not turn into a confirmed defect.
 export function compareLoads(
@@ -50,11 +87,14 @@ export function compareLoads(
   failing: PageText,
   readyGone: boolean,
   explicit: boolean,
-): Pick<FailureUi, "data" | "readyGone" | "unclear" | "empty"> {
+): Pick<FailureUi, "data" | "readyGone" | "unclear" | "empty" | "saysEmpty"> {
   const before = new Set(good.lines.map(same)),
     after = new Set(failing.lines.map(same));
   const lost = [...before].filter((line) => !after.has(line));
-  const added = failing.lines.filter((line) => !before.has(same(line)));
+  const varying = new Set(good.varying?.map(same));
+  const added = failing.lines.filter(
+    (line) => !before.has(same(line)) && !varying.has(same(line)),
+  );
   const media = good.media - failing.media;
   return {
     readyGone,
@@ -72,9 +112,11 @@ export function compareLoads(
         (line) =>
           /\p{L}{2}/u.test(line) &&
           !isEmptyState(line) &&
+          !isCounter(line) &&
           !/^(loading|please wait)\b/i.test(line),
       ),
     empty: failing.lines.some((line) => isEmptyState(line)),
+    saysEmpty: added.some((line) => isEmptyState(line)),
   };
 }
 // Visible lines that may be an error, an empty state or a loading message.
@@ -161,6 +203,8 @@ export function matchRead(
   input: ScanInput,
   // The body of a read that is sent as a POST.
   body?: string | null,
+  // The request that is being followed. A batch can hold the same read twice.
+  wanted?: string,
 ) {
   if (url.origin !== (input.apiOrigin ?? origin)) return;
   if (body !== undefined) {
@@ -197,15 +241,129 @@ export function matchRead(
   const prefix = (input.endpoint ?? "/api/trpc") + "/";
   if (!input.trpc || !url.pathname.startsWith(prefix)) return;
   const names = url.pathname.slice(prefix.length).split(",");
-  const index = names.indexOf(input.trpc);
-  if (index < 0 || names.lastIndexOf(input.trpc) !== index) return;
   try {
     const raw = JSON.parse(url.searchParams.get("input") ?? "null");
-    const value = url.searchParams.get("batch") === "1" ? raw?.[index] : raw;
-    return { key: JSON.stringify([input.trpc, value]), index };
+    const batch = url.searchParams.get("batch") === "1";
+    if (!batch && names.length > 1) return;
+    const found = names.flatMap((name, index) =>
+      name === input.trpc
+        ? [
+            {
+              key: JSON.stringify([name, batch ? raw?.[index] : raw]),
+              index,
+              count: names.length,
+            },
+          ]
+        : [],
+    );
+    return found.find((f) => f.key === wanted) ?? found[0];
   } catch {
     return;
   }
+}
+type PeerRead = NonNullable<ReturnType<typeof peerReads.get>>;
+// Get the real answer for a tRPC batch and put errors in some places of it.
+async function failSome(
+  route: Route,
+  read: PeerRead,
+  count: number,
+  places: number[],
+  status: number,
+) {
+  const url = new URL(route.request().url());
+  const all = await read(route, url);
+  if (!Array.isArray(all) || all.length !== count) throw Error();
+  const wrapped = all.some(
+    (r) =>
+      r?.result?.data &&
+      typeof r.result.data === "object" &&
+      "json" in r.result.data,
+  );
+  const names = url.pathname.split("/").at(-1)!.split(",");
+  for (const place of places) {
+    const error = {
+      message: "Temporary test outage",
+      code: -32603,
+      data: {
+        code: "INTERNAL_SERVER_ERROR",
+        httpStatus: status,
+        path: names[place],
+      },
+    };
+    all[place] = { error: wrapped ? { json: error } : error };
+  }
+  return all;
+}
+// Fail several reads for good in one load, and return the error messages that
+// the page shows then. It cannot say which read leads to which message.
+export async function failTogether(
+  page: Page,
+  origin: string,
+  inputs: ScanInput[],
+  open: () => Promise<boolean>,
+  usual: PageText,
+): Promise<{ line: string; announced?: boolean }[]> {
+  const times: number[] = [];
+  await page.route("**/*", async (route) => {
+    const req = route.request();
+    if (
+      !["GET", "POST"].includes(req.method()) ||
+      !["xhr", "fetch"].includes(req.resourceType())
+    )
+      return route.fallback();
+    const url = new URL(req.url());
+    const body = req.method() === "POST" ? req.postData() : undefined;
+    const found = inputs.flatMap(
+      (input) => matchRead(url, origin, input, body) ?? [],
+    );
+    if (!found.length) return route.fallback();
+    times.push(performance.now());
+    const read = peerReads.get(page);
+    const count =
+      "count" in found[0] && typeof found[0].count === "number"
+        ? found[0].count
+        : 1;
+    const answers =
+      read && count > 1
+        ? await failSome(
+            route,
+            read,
+            count,
+            found.map((f) => f.index),
+            503,
+          ).catch(() => undefined)
+        : undefined;
+    if (page.isClosed()) return;
+    await route
+      .fulfill(
+        answers
+          ? { status: 207, json: answers }
+          : { status: 503, json: { error: "Temporary test outage" } },
+      )
+      .catch(() => {});
+  });
+  if (!(await open())) return [];
+  const start = performance.now();
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const now = performance.now();
+    if (now - start > 30000) break;
+    const gap = times.length > 1 ? times.at(-1)! - times.at(-2)! : 0;
+    if (now - (times.at(-1) ?? start) >= Math.max(6000, 2 * gap + 1500)) break;
+  }
+  const known = new Set([...usual.lines, ...(usual.varying ?? [])].map(same));
+  const fresh = (lines: string[]) => lines.filter((l) => !known.has(same(l)));
+  const text = await page.evaluate(noticeLines);
+  const found = [];
+  for (const line of errorLines(fresh(text.errors), fresh(text.empty)).slice(
+    0,
+    5,
+  ))
+    found.push({
+      line: cleanText(line),
+      announced: await page.evaluate(isAnnounced, [line]),
+    });
+  return found;
 }
 export async function watchRead(
   page: Page,
@@ -354,7 +512,7 @@ export async function watchRead(
 
   const match = (req: Request) =>
     req.method() === "GET"
-      ? matchRead(new URL(req.url()), origin, input)
+      ? matchRead(new URL(req.url()), origin, input, undefined, key)
       : req.method() === "POST"
         ? matchRead(new URL(req.url()), origin, input, req.postData())
         : undefined;
@@ -372,7 +530,24 @@ export async function watchRead(
     if (attempts.length < 1000) attempts.push(time());
     void record(attempts.length === 1 ? "pending" : "retry");
   });
-  let captured = false;
+  let captured = false,
+    together = 0;
+  // A page often sends many tRPC reads as one request. Only the tested one
+  // should fail, because that is how one broken query looks.
+  async function failOne(
+    route: Route,
+    item: { index: number; count?: number },
+    status: number,
+  ) {
+    const read = peerReads.get(page);
+    if (!input.trpc || !item.count || item.count < 2 || !read) return;
+    try {
+      return await failSome(route, read, item.count, [item.index], status);
+    } catch {
+      // A streamed or encoded answer cannot be changed in one place.
+      together = Math.max(together, item.count - 1);
+    }
+  }
   await page.route("**/*", async (route) => {
     const req = route.request();
     const item = match(req);
@@ -413,11 +588,18 @@ export async function watchRead(
         body:
           mode === "invalid" ? "{" : mode === "empty" ? "[]" : '{"data":{}}',
       });
-    else
-      await route.fulfill({
-        status: Number(mode),
-        json: { error: "Temporary test outage" },
-      });
+    else {
+      const answers = await failOne(route, item, Number(mode));
+      if (page.isClosed()) return;
+      await route.fulfill(
+        answers
+          ? { status: 207, json: answers }
+          : {
+              status: Number(mode),
+              json: { error: "Temporary test outage" },
+            },
+      );
+    }
     if (!page.isClosed()) {
       void record("after-injection");
       for (const ms of [50, 250, 750])
@@ -447,7 +629,8 @@ export async function watchRead(
           return reply?.data != null && !reply?.errors?.length;
         }
         const result = (Array.isArray(body) ? body[item.index] : body)?.result;
-        return !!result && Object.hasOwn(result, "data");
+        // A procedure that returns nothing has no data.
+        return !!result && typeof result === "object";
       },
       { timeout: input.timeoutMs ?? 15000 },
     )
@@ -592,5 +775,6 @@ export async function watchRead(
     timeline,
     settleRecovery,
     injected: () => !!failed,
+    together: () => together,
   };
 }

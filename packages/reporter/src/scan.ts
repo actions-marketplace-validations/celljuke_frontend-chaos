@@ -19,6 +19,10 @@ import {
 } from "./project.js";
 import {
   compareLoads,
+  commonText,
+  failTogether,
+  busySelector,
+  pageText,
   watchRead,
   type FailureUi,
   type PageText,
@@ -327,6 +331,12 @@ async function attempt(
           ),
         );
       else failure.data = "unknown";
+      if (failure.lines?.length)
+        // Not enumerable, so that it never gets into a saved report.
+        Object.defineProperty(failure, "message", {
+          value: hidePrivate(failure.lines[0]).slice(0, 120),
+        });
+      if (read.together()) failure.together = read.together();
       // Page text is only needed for the comparison. Keep it out of the report.
       delete failure.lines;
       Object.assign(row, judgeFailure(failure, row.network.retries));
@@ -731,10 +741,96 @@ export function judgeFailure(
     detail:
       "The request failed" +
       after +
-      ". The page then showed no data and no error message.",
+      (failure.saysEmpty
+        ? ". The page then said that there is nothing to show, not that something failed."
+        : ". The page then showed no data and no error message."),
   };
 }
-// One normal load at the same size, to see what a failing page is missing.
+// Two normal loads, to see what a failing page is missing. Two of them show
+// which text changes from load to load by itself.
+async function normalLoads(
+  browser: Browser,
+  project: ProjectConfig,
+  input: ScanInput,
+) {
+  const [a, b] = await Promise.all([
+    normalLoad(browser, project, input),
+    normalLoad(browser, project, input),
+  ]);
+  return a ? commonText(a, b) : b;
+}
+// The same without following one request, for checks that share the result.
+export async function normalPage(
+  browser: Browser,
+  project: ProjectConfig,
+  input: ScanInput,
+) {
+  const load = async () => {
+    const page = await createLocalPage(browser, project);
+    try {
+      page.setDefaultTimeout(input.timeoutMs ?? 15000);
+      await page.setViewportSize({ width: 1280, height: 800 });
+      const url = new URL(input.path, project.origin);
+      const response = await page.goto(url.href, { waitUntil: "load" });
+      if (!response?.ok()) return;
+      if (input.ready)
+        await page
+          .locator(input.ready)
+          .filter({ visible: true })
+          .first()
+          .waitFor();
+      await page
+        .waitForLoadState("networkidle", { timeout: 5000 })
+        .catch(() => {});
+      const busy = input.loading ?? busySelector;
+      await page
+        .locator(busy)
+        .filter({ visible: true })
+        .first()
+        .waitFor({ state: "hidden", timeout: 5000 })
+        .catch(() => {});
+      await settle(page);
+      await page.waitForTimeout(500);
+      return await page.evaluate(pageText, busy);
+    } catch {
+      return;
+    } finally {
+      await page.close().catch(() => {});
+    }
+  };
+  const [a, b] = await Promise.all([load(), load()]);
+  return a ? commonText(a, b) : b;
+}
+// The error messages that show when all of these reads fail.
+export async function messagesOf(
+  browser: Browser,
+  project: ProjectConfig,
+  input: ScanInput,
+  reads: Partial<ScanInput>[],
+  usual?: PageText,
+) {
+  if (!usual) return [];
+  const page = await createLocalPage(browser, project);
+  try {
+    page.setDefaultTimeout(input.timeoutMs ?? 15000);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const url = new URL(input.path, project.origin);
+    const found = await failTogether(
+      page,
+      url.origin,
+      reads.map((r) => ({ path: input.path, ...r })),
+      async () => !!(await page.goto(url.href, { waitUntil: "load" }))?.ok(),
+      usual,
+    );
+    return found.map((f) => ({
+      ...f,
+      line: hidePrivate(f.line).slice(0, 120),
+    }));
+  } finally {
+    await page.close().catch(() => {});
+  }
+}
+// One normal load at the same size.
 async function normalLoad(
   browser: Browser,
   project: ProjectConfig,
@@ -948,6 +1044,7 @@ export async function scan(
   raw: unknown,
   baseline?: string,
   progress?: ProgressHandler,
+  normal?: () => Promise<PageText | undefined>,
 ) {
   const { input: planned, checks, automatic } = planScan(raw);
   let breakpoints: number[] | undefined;
@@ -1049,7 +1146,9 @@ export async function scan(
   for (const check of checks) {
     await notify(check.name, 1);
     const persistent = check.name.startsWith("fails-");
-    if (persistent) reference = await normalLoad(browser, project, input);
+    if (persistent)
+      reference =
+        (await normal?.()) ?? (await normalLoads(browser, project, input));
     const old = prior?.find((r) => r.name === check.name);
     const result = await attempt(
       browser,
@@ -1111,26 +1210,34 @@ export async function scan(
     }
     if (row.failure?.defect) {
       await notify(check.name, 2);
-      const again = (
-        await attempt(
-          browser,
-          project,
-          dir,
-          input,
-          check,
-          1,
-          false,
-          undefined,
-          reference,
-        )
-      ).row;
+      const retry = async (n: number) =>
+        (
+          await attempt(
+            browser,
+            project,
+            dir,
+            input,
+            check,
+            n,
+            false,
+            undefined,
+            reference,
+          )
+        ).row;
+      const { kind } = row.failure;
+      const same = (r: Row) => !!r.failure?.defect && r.failure.kind === kind;
+      const again = await retry(1);
       row.repeatImage = again.image;
-      if (again.failure?.defect && again.failure.kind === row.failure.kind) {
+      if (same(again)) {
         row.status = "confirmed";
         row.detail += " Repeated 2 of 2.";
+      } else if (same(await retry(2))) {
+        // Something else on the page can hide it in a single load.
+        row.status = "confirmed";
+        row.detail += " It happened 2 of 3 times.";
       } else {
         row.failure.defect = false;
-        row.detail += " It did not happen the second time.";
+        row.detail += " It did not happen again.";
       }
     }
     let repeatedErrors = row.runtime?.pageErrors ?? [];

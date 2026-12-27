@@ -76,6 +76,55 @@ export function measureControls(
     /^(?:_?[a-z]|.{1,2}$|(?:Primitive|Slot|Styled|Motion|Memo|ForwardRef|Radix|Popper|Portal|Presence|Provider|Context|Fragment|Suspense|Link|Button|Icon|IconButton|Badge|Input|Box|Flex|Stack|Div|Comp|Component|Trigger|Root|Item|Content|Wrapper|Container|Layout|Page|App|Anonymous|Unknown)(?:$|[A-Z.]))|(?:Trigger|Slot|SlotClone|Provider|Context|Boundary|Router|Primitive|Impl|Root|Item|Anchor|Handler|Layout|Page)$/;
   const library =
     /^(?:Tooltip|Popover|Dropdown|Dialog|Sheet|Select|Command|Tabs|Toggle|Collapsible|Accordion|ScrollArea|Table|DataTable|Form|Label|Card|Menu|Sidebar|Header|Footer|Nav|Toolbar|Checkbox|Switch)(?:Trigger|Content|Item|Button|Group|Menu|Header|Footer|Label|Root|List|Provider|Inset|Rail|Area|Row|Cell|Body|Head)*$/;
+  // Whether something in front hides text or an image that a person sees in el.
+  function covers(front: DOMRect, el: Element) {
+    const walker = document.createTreeWalker(
+      el,
+      NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT,
+    );
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      const parent = node instanceof Element ? node : node.parentElement!;
+      let boxes: DOMRect[];
+      if (node instanceof Element) {
+        if (!node.matches("img,svg,video,canvas,input,progress,meter"))
+          continue;
+        boxes = [node.getBoundingClientRect()];
+      } else {
+        if (!node.textContent?.trim()) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        boxes = [...range.getClientRects()];
+      }
+      if (
+        !parent.checkVisibility({
+          checkOpacity: true,
+          checkVisibilityCSS: true,
+        })
+      )
+        continue;
+      for (const b of boxes) {
+        let { left, top, right, bottom } = b;
+        // Text that is cut off with an ellipsis ends where its box ends.
+        for (let e: Element | null = parent; e; e = e.parentElement) {
+          if (getComputedStyle(e).overflow !== "visible") {
+            const c = e.getBoundingClientRect();
+            left = Math.max(left, c.left);
+            top = Math.max(top, c.top);
+            right = Math.min(right, c.right);
+            bottom = Math.min(bottom, c.bottom);
+          }
+          if (e === el) break;
+        }
+        if (
+          Math.min(right, front.right) - Math.max(left, front.left) > 1 &&
+          Math.min(bottom, front.bottom) - Math.max(top, front.top) > 1
+        )
+          return true;
+      }
+    }
+    return false;
+  }
   function component(el: Element) {
     const key = Object.keys(el).find((k) => k.startsWith("__reactFiber$"));
     type Fiber = { _debugOwner?: Fiber; type?: unknown; name?: unknown };
@@ -418,6 +467,8 @@ export function measureControls(
     sidebar?: { width: number; remaining: number; share: number };
     advisory?: string;
     peer?: boolean;
+    // A button in front of a link hides text or an image of the link.
+    coversText?: boolean;
     receiverPath?: string;
     measuredBlocker?: Box;
     measuredIntersection?: Box;
@@ -1097,6 +1148,15 @@ export function measureControls(
         fix =
           "Reserve separate space for each action and allow the content column to shrink.";
       }
+      const coversText =
+        (peer &&
+          !bad &&
+          el.matches('a[href],[role="link"]') &&
+          covers(obstruction!, el)) ||
+        undefined;
+      if (coversText)
+        fix =
+          "Leave room for the button next to the text, for example with padding at the end of the link.";
       // A small decorative icon at the edge of a field is advisory. Never
       // discount another actionable control or an intercepted center.
       const decorative =
@@ -1129,6 +1189,37 @@ export function measureControls(
         skip("decorative input edge candidate");
         continue;
       }
+      // A link can fill a whole row, with a small button on top of its empty
+      // part. Both work, as long as the button hides none of the link's content.
+      const onTop =
+        el.matches('a[href],[role="link"]') &&
+        !bad &&
+        !center &&
+        css.pointerEvents !== "none" &&
+        blocked.size > 0 &&
+        [...blocked.keys()].every((e) => {
+          if (
+            !e.matches(selector) ||
+            /fixed|sticky/.test(getComputedStyle(e).position)
+          )
+            return false;
+          const r = e.getBoundingClientRect();
+          const middle = topAt(r.x + r.width / 2, r.y + r.height / 2);
+          return (
+            !!middle &&
+            holds(e, middle) &&
+            r.left >= rect.left - 1 &&
+            r.right <= rect.right + 1 &&
+            r.top >= rect.top - 1 &&
+            r.bottom <= rect.bottom + 1 &&
+            r.width * r.height <= area * 0.15 &&
+            !covers(r, el)
+          );
+        });
+      if (onTop) {
+        skip("button on an empty part of a row link");
+        continue;
+      }
       // A wide row wrapper can extend a few pixels beyond its clip.
       // Its nested buttons still receive their own independent probes.
       const minorEdge =
@@ -1157,6 +1248,7 @@ export function measureControls(
         component,
         rowIndex,
         peer,
+        coversText,
         sidebar,
         horizontal,
         measured: box(rect),

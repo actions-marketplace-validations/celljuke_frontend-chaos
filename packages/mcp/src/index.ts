@@ -38,6 +38,7 @@ import {
   checklistText,
   isApproved,
   planVerify,
+  shortFiles,
   proposeChecklist,
   readableVerify,
   readChecklist,
@@ -120,7 +121,7 @@ function imageContent(path: string) {
 
 export async function start() {
   const server = new McpServer(
-    { name: "frontend-chaos", version: "1.6.1" },
+    { name: "frontend-chaos", version: "1.6.2" },
     {
       instructions:
         "For authorized protected tasks, use chaos_login on login_required. Tell the user to sign in only in the browser, wait with action wait until verified, then retry the same request once. Never request credentials. Review related findings and screenshots before repair. Preserve roles, single-line input behavior, keyboard access and original assertions. Report suspected false positives. Request screenshot on both runs to compare visually. In a session, compare what each step returns with what a user would expect. Saves get made-up answers. Later reads show them only where the address allows it, so old data after a reload is not a bug by itself.",
@@ -635,7 +636,7 @@ export async function start() {
     {},
     () => ({
       origin,
-      version: "1.6.1",
+      version: "1.6.2",
       examples: examples.map((e) => e.plan.name),
       schema: description(),
     }),
@@ -951,6 +952,7 @@ export async function start() {
           base: args.base ?? saved.base,
           checklist: args.checklist ?? saved.checklist,
           strict: args.strict || saved.strict,
+          only: args.only || saved.only,
           clicks: args.clicks && saved.clicks !== false,
           accessibility: args.accessibility && saved.accessibility !== false,
           browser:
@@ -972,12 +974,14 @@ export async function start() {
         };
       }
       if (plan) {
-        const {
-          change,
-          input: _input,
-          ...rest
-        } = planVerify(input, project?.startPath);
-        return { origin, base: change.base, ...rest };
+        const { change, input: _input, ...rest } = planVerify(input, project);
+        return {
+          origin,
+          base: change.base,
+          ...rest,
+          pages: rest.pages.map(shortFiles),
+          dynamic: rest.dynamic.map(shortFiles),
+        };
       }
       if (
         input.pages.some((p) => p.auth) &&
