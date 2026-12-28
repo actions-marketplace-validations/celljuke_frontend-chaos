@@ -2,6 +2,18 @@
 
 Upgrade with `npx frontend-chaos@latest update --latest`, then restart your agent. These versions changed some results. [Release notes](https://github.com/celljuke/frontend-chaos/releases) cover the rest.
 
+## 1.6.5
+
+Run `npx frontend-chaos update` after installing, then restart your agent.
+
+- **The same result in every run.** On a slow page, `verify` could miss text such as “No orders” that shows while the orders are still loading. It now looks for longer and waits until the page has shown something.
+- **Forms that open late.** A form in a slow dialog could go missing from the report. It is now tested, or the report says that it was not. The report also says when a page has more than three forms.
+- **Empty session file.** The search for a real address explains this too.
+- **Automatic saves.** A save that the page sends by itself is no longer blamed on the button that was clicked before it.
+- **Notices about something else.** A message such as “Live editing is unavailable” no longer counts as the error message for a failed request if the page also shows it when nothing fails. Before, a part of the page that stayed empty could be PASSED.
+- **Forms next to a live service.** The sign-in of Liveblocks, Pusher and similar services is no longer taken for the save of a form. If the save cannot be told apart from what the page sends by itself, the report says that it was not tested.
+- **Tabs that stay empty.** If a tab shows nothing new even when its request works, the report now says that the result is not clear instead of PASSED. It also waits longer for a slow list before it compares.
+
 ## 1.6.4
 
 Run `npx frontend-chaos update` after installing, then restart your agent.

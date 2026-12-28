@@ -1,6 +1,12 @@
 import type { Browser, Page, Request, Route } from "playwright";
 import type { ScanInput } from "@frontend-chaos/core";
-import { impactOf, isRead } from "@frontend-chaos/network";
+import {
+  cleanText,
+  impactOf,
+  isLiveSignIn,
+  isRead,
+  observations,
+} from "@frontend-chaos/network";
 import {
   beforeSave,
   judgeFailedSave,
@@ -13,10 +19,14 @@ import { digest } from "./index.js";
 import { isAnnounced } from "./announced.js";
 import { createLocalPage, type ProjectConfig } from "./project.js";
 import {
+  addCounts,
+  countLines,
   noticeLines,
   pageText,
+  same,
   watchRead,
   type FailureUi,
+  type LineCounts,
   type PageText,
 } from "./recovery.js";
 
@@ -67,7 +77,13 @@ export async function open(
       .waitFor({ state: "hidden", timeout: 3000 })
       .catch(() => {});
     if (visit.opener) {
+      const forms = () =>
+        [...document.forms].filter((f) => f.getClientRects().length > 0).length;
+      const before = await page.evaluate(forms);
       await page.locator(visit.opener).click({ timeout: 2000 });
+      // It can take a while to open when much runs at once.
+      for (let i = 0; i < 15 && (await page.evaluate(forms)) <= before; i++)
+        await pause(200);
       await pause(400);
     }
     if (named) await page.evaluate(measureControls);
@@ -254,6 +270,14 @@ export const unsure = (reason: string): Outcome => ({
   status: "look-at",
   reason,
 });
+// The save check words its advice for scenario files.
+export const unclearReason = (error: unknown) =>
+  error instanceof Error
+    ? error.message.replace(
+        /\s*Name the message with error\.?$/,
+        " If it is one, run verify again with its selector as --error-marker=SELECTOR.",
+      )
+    : "It is not clear";
 // A defect only counts when it happens again on a fresh page.
 export async function repeated(run: () => Promise<Outcome | undefined>) {
   const first = await run();
@@ -262,7 +286,6 @@ export async function repeated(run: () => Promise<Outcome | undefined>) {
     ? { ...first, reason: first.reason + ". Repeated 2 of 2" }
     : unsure("It failed once and not the second time. " + first.reason);
 }
-const same = (line: string) => line.toLowerCase().replace(/\d+/g, "#");
 // What the click should have added, compared with what the failed one shows.
 export function judgeClick(
   before: PageText,
@@ -271,6 +294,13 @@ export function judgeClick(
   failure: FailureUi,
   explicit = false,
 ): Outcome {
+  // Text that comes without the click says nothing about it.
+  const own = good.own;
+  if (own?.size)
+    [before, good, after] = [before, good, after].map((p) => ({
+      ...p,
+      lines: p.lines.filter((line) => !own.has(same(line))),
+    }));
   if (failure.kind === "error-shown") return { status: "passed" };
   if (failure.retrying)
     return {
@@ -299,7 +329,11 @@ export function judgeClick(
     : more > 0
       ? after.lines.length < good.lines.length
       : good.media > before.media && after.media < good.media;
-  // The click changed nothing a person can see, so nothing was lost.
+  // Without a visible difference, there is nothing that could be missing.
+  if (!added.length && more <= 0 && good.media <= before.media)
+    return unsure(
+      "The click showed nothing new even when its request worked, so it is not clear what a failure hides",
+    );
   if (!missing) return { status: "passed" };
   if (
     !explicit &&
@@ -340,6 +374,8 @@ export async function checkClick(
   { selector, read }: ClickRead,
   // Told about each error, and whether a screen reader is told as well.
   heard?: (announced: boolean | undefined) => void,
+  // What the page shows without any click.
+  alone: LineCounts = new Map(),
 ): Promise<Outcome> {
   const input: ScanInput = {
     path: visit.path,
@@ -381,26 +417,78 @@ export async function checkClick(
   }
   const normal = await run(false, undefined, async (page, watch, before) => {
     if (!(await watch.outcome()).ok) return;
-    await pause(400);
-    return { before, good: await text(page, visit) };
+    // Wait until the data is on the page and nothing more is added.
+    let good = await text(page, visit),
+      still = 0;
+    for (let i = 0; i < 16 && still < 2; i++) {
+      await pause(300);
+      const now = await text(page, visit);
+      const shows = now.lines.some((l) => !before.lines.includes(l));
+      still =
+        !now.busy && shows && now.lines.length === good.lines.length
+          ? still + 1
+          : 0;
+      good = now;
+    }
+    return { before, good };
   });
   if (!normal) return unsure("The click could not be repeated");
-  const failing = () =>
-    run(true, normal.good, async (page, watch) => {
-      const failure = await watch.afterRetries();
-      if (failure?.kind === "error-shown")
-        heard?.(failure.announced ?? failure.via === "alert");
-      return (
-        failure &&
-        judgeClick(
-          normal.before,
-          normal.good,
-          await text(page, visit),
-          failure,
-          !!visit.errorMarker,
-        )
-      );
+  const own = addCounts(new Map(), alone);
+  // Click again without a failure, and see whether the same message comes.
+  const comesAnyway = async (message: LineCounts, ms: number) => {
+    const all = () =>
+      [...message].every(([line, count]) => (own.get(line) ?? 0) >= count);
+    await run(false, undefined, async (page) => {
+      const end = Date.now() + ms;
+      while (!all() && Date.now() < end) {
+        // Only the message. The rest is what the click is meant to show.
+        const now = await countLines(page);
+        addCounts(own, new Map([...now].filter(([line]) => message.has(line))));
+        await pause(300);
+      }
     });
+    return all();
+  };
+  const failing = async (): Promise<Outcome | undefined> => {
+    for (let i = 0; i < 3; i++) {
+      const start = Date.now();
+      const good = { ...normal.good, own };
+      const found = await run(true, good, async (page, watch) => {
+        const failure = await watch.afterRetries();
+        if (!failure) return;
+        const counts = await countLines(page);
+        const said = new Set(failure.lines?.map(same));
+        return {
+          failure,
+          after: await text(page, visit),
+          message: new Map(
+            [...counts].filter(([line]) => said.has(cleanText(line))),
+          ),
+        };
+      });
+      if (!found) return;
+      const { failure, after, message } = found;
+      if (failure.kind === "error-shown") {
+        if (
+          failure.via !== "marker" &&
+          message.size &&
+          (await comesAnyway(message, Date.now() - start + 1500))
+        )
+          continue;
+        heard?.(failure.announced ?? failure.via === "alert");
+      }
+      return judgeClick(
+        normal.before,
+        good,
+        after,
+        failure,
+        !!visit.errorMarker,
+      );
+    }
+    return unsure(
+      "The page keeps showing error messages that also come without a failure",
+    );
+  };
   return (
     (await repeated(failing)) ??
     unsure("The click did not send the same request again")
@@ -574,8 +662,10 @@ export async function findForms(
   project: ProjectConfig,
   visit: Visit,
 ) {
-  const page = await open(browser, project, visit);
-  if (!page) return [];
+  const page =
+    (await open(browser, project, visit)) ??
+    (await open(browser, project, visit));
+  if (!page) throw Error("The page did not open again");
   try {
     return await formsOn(page);
   } catch {
@@ -609,6 +699,7 @@ export function isWrite(r: Request, project: ProjectConfig) {
         (v) => new URL(v).origin === url.origin,
       )) &&
     !telemetry.test(url.pathname) &&
+    !isLiveSignIn(url.pathname) &&
     impactOf(
       {
         url: r.url(),
@@ -621,6 +712,75 @@ export function isWrite(r: Request, project: ProjectConfig) {
       project.ignoreBlocked,
     ) !== "note"
   );
+}
+// What the page does while nobody touches it.
+export type Alone = { writes: ReadonlySet<string>; lines: LineCounts };
+export const nothingAlone = (): Alone => ({
+  writes: new Set(),
+  lines: new Map(),
+});
+// Watch the page without touching it. What it sends or says now does not belong
+// to any button or failure. Nothing of it reaches the server.
+export async function watchAlone(
+  browser: Browser,
+  project: ProjectConfig,
+  visit: Visit,
+  ms = 10000,
+): Promise<Alone> {
+  const writes = new Set<string>(),
+    lines: LineCounts = new Map();
+  const page = await open(browser, project, visit, false, (p) =>
+    p.on("request", (r) => {
+      if (!r.isNavigationRequest() && isWrite(r, project)) writes.add(keyOf(r));
+    }),
+  );
+  try {
+    const start = Date.now();
+    // Late notices come from services that cannot be reached. A page that had
+    // nothing blocked needs less time.
+    const calm = () =>
+      !writes.size && !observations.get(page!)?.summary().blocked;
+    while (page && Date.now() - start < (calm() ? ms / 2 : ms)) {
+      addCounts(lines, await countLines(page));
+      await pause(400);
+    }
+  } catch {
+    // It may leave by itself. What was seen until then still counts.
+  } finally {
+    await page?.close().catch(() => {});
+  }
+  return { writes, lines };
+}
+const keyOf = (r: Request) => r.method() + " " + new URL(r.url()).pathname;
+// Judge a failed save. A message that the page also shows by itself is no
+// answer to the save, but it is no proof that the save was silent either.
+export async function judgeSave(
+  page: Page,
+  check: Parameters<typeof judgeFailedSave>[1],
+  options: Parameters<typeof judgeFailedSave>[2],
+  own: LineCounts,
+) {
+  const { before } = options;
+  const problems = await judgeFailedSave(page, check, {
+    ...options,
+    before: {
+      ...before,
+      lines: [...before.lines, ...own.keys()],
+      retries:
+        before.retries ||
+        [...own.keys()].filter((l) => /^(?:try again|retry)\b/.test(l)).length,
+    },
+  });
+  if (!check.error && problems.includes("no-error")) {
+    const known = new Set(before.lines.map(same));
+    const { errors } = await page.evaluate(noticeLines);
+    const late = errors.filter((l) => !known.has(same(l)) && own.has(same(l)));
+    if (errorLines(late, []).length)
+      throw Error(
+        "The only error message on the page also shows when nothing was sent, so it is not clear that the user learns about this failure",
+      );
+  }
+  return problems;
 }
 // Wait until the page sends something. False when it never does.
 export async function arrived(
@@ -694,6 +854,8 @@ export async function checkForm(
   form: SimpleForm,
   fixes: Record<SaveProblem, string>,
   heard?: (announced: boolean | undefined) => void,
+  // What the page does without any click, such as an automatic save.
+  alone: Alone = nothingAlone(),
 ): Promise<{
   failed?: Outcome;
   double?: Outcome;
@@ -701,6 +863,10 @@ export async function checkForm(
   session?: Outcome;
   rejected?: Outcome;
   silent?: boolean;
+  // After the click, only requests were seen that the page also sends itself.
+  mixed?: boolean;
+  // It was found, and then could not be opened or filled.
+  untested?: boolean;
   // Method and path of the save.
   request?: string;
 }> {
@@ -708,6 +874,22 @@ export async function checkForm(
   // What the last run sent. It stays in memory and is never reported.
   let requests: Sent[] = [];
   let lastKey: string | undefined;
+  let pressed = 0;
+  let mixed = false;
+  const values = form.fields
+    .filter((f) => f.kind === "text")
+    .map((f) => f.value);
+  // A request that the page also sends by itself is the save only if it brings
+  // the typed text and follows the click at once.
+  const belongs = (r: Request, started: boolean) => {
+    if (!alone.writes.has(keyOf(r))) return true;
+    const soon = Date.now() - pressed <= 800;
+    if (soon) mixed = true;
+    return (
+      (started || soon) &&
+      carriesTyped([{ url: r.url(), body: r.postData() }], values) === true
+    );
+  };
   // How this app marks a good answer, such as {"ok": true}. An app that does
   // this can also say no with status 200.
   let flag: "ok" | "success" | undefined;
@@ -738,6 +920,7 @@ export async function checkForm(
       writes: [] as { key: string; at: number }[],
       left: false,
     };
+    pressed = 0;
     try {
       await page.route("**/*", async (route) => {
         const r = route.request();
@@ -753,19 +936,15 @@ export async function checkForm(
           ["fetch", "xhr"].includes(r.resourceType()) &&
           url.origin === origin
         ) {
-          if (!isRead(r, project.postReads))
-            state.writes.push({
-              key: r.method() + " " + url.pathname,
-              at: Date.now(),
-            });
+          if (isWrite(r, project) && belongs(r, true))
+            state.writes.push({ key: keyOf(r), at: Date.now() });
           return signedOut(route).catch(() => {});
         }
         if (!isWrite(r, project)) return route.fallback();
-        state.writes.push({
-          key: r.method() + " " + url.pathname,
-          at: Date.now(),
-        });
-        lastKey ??= r.method() + " " + url.pathname;
+        if (!belongs(r, state.writes.length > 0))
+          return answer(route).catch(() => {});
+        state.writes.push({ key: keyOf(r), at: Date.now() });
+        lastKey ??= keyOf(r);
         const type = r.headers()["content-type"];
         requests.push({
           url: r.url(),
@@ -782,7 +961,10 @@ export async function checkForm(
     }
   }
   const selectorOf = (f: FormField) => fieldSelector(form, f);
-  const button = (page: Page) => submitButton(page, form);
+  const button = (page: Page) => {
+    pressed = Date.now();
+    return submitButton(page, form);
+  };
   const refuse = (route: Route) =>
     pause(100).then(() =>
       route.fulfill({ status: 500, json: { error: "Temporary test outage" } }),
@@ -869,7 +1051,7 @@ export async function checkForm(
     const gone = await watchLeaving();
     if (gone) return gone;
     try {
-      const problems = await judgeFailedSave(
+      const problems = await judgeSave(
         page,
         {
           failedSave: "form",
@@ -884,14 +1066,16 @@ export async function checkForm(
           sent: () => state.writes.length,
           lastSent: () => state.writes.at(-1)!.at,
         },
+        alone.lines,
       );
       const late = expired && (await away());
       if (late) return late;
       if (!problems.length) {
         const now = await page.evaluate(noticeLines);
+        const own = (l: string) => alone.lines.has(same(l));
         const errors = errorLines(
-          now.errors.filter((l) => !quiet.errors.includes(l)),
-          now.empty.filter((l) => !quiet.empty.includes(l)),
+          now.errors.filter((l) => !quiet.errors.includes(l) && !own(l)),
+          now.empty.filter((l) => !quiet.empty.includes(l) && !own(l)),
         );
         if (errors.length) heard?.(await page.evaluate(isAnnounced, errors));
       }
@@ -901,15 +1085,19 @@ export async function checkForm(
       if (late) return late;
       return {
         sent: true,
-        unclear: error instanceof Error ? error.message : "It is not clear",
+        unclear: unclearReason(error),
       };
     }
   }
-  const first = await failing();
-  if (!first) return {};
-  if (!first.sent) return first.left || form.choices ? {} : { silent: true };
+  const first = (await failing()) ?? (await failing());
+  if (!first) return { untested: true };
+  if (!first.sent)
+    return first.left || form.choices
+      ? {}
+      : mixed
+        ? { mixed }
+        : { silent: true };
   const request = lastKey;
-  const values = typed.map((f) => f.value);
   let sent: Outcome | undefined;
   const carried = carriesTyped(requests, values);
   if (carried) sent = { status: "passed" };
